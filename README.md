@@ -164,6 +164,8 @@ formal-verification-halmos
 
 文末的「人工签字」表在生成时是「（待填写）」，需要人工填上确认人与确认日期。
 
+签字这一步可以用命令辅助：运行 `/smart-contract-audit-toolkit:sign-scope`，它会逐条展示每条信任假设（主体、假设、不成立后果、核对方法、依据），你逐条确认后由它精确改写状态列、填写签字栏，并做一次门禁预检，当场告诉你还差什么。它**不提供「全部确认」**——逐条核对是这一步唯一的价值，AI 不代签。
+
 想先看看产出长什么样，可以读仓库里的示例模板 [`.audit/scope.md.template`](./.audit/scope.md.template)（里面的假设、参数、路径都是虚构示例，不要直接复制使用）。
 
 工作流返回 `{ system, economics, docs, docCheck, pendingAssumptionCount, archive }`，`archive` 为 `{ status, path, error?, writtenLength? }`。归档做了两道纯代码校验：写入路径必须等于 `.audit/scope.md`；实际写入长度与预期偏差超过 `max(64, 2%)` 判为"疑似被概括或截断"并标 `Failed`。写入失败只记录在 `archive` 里，不影响已经算出来的分析结果。
