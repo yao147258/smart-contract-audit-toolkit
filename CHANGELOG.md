@@ -18,6 +18,23 @@
 
   升级后第一次跑一定会卡在第 2 步，这是设计意图：L2 语义审计判断"代码行为 ≠ 业务意图"的能力完全取决于它知不知道业务意图，没有经人工签字的信任假设，AI 只能报模式化漏洞，还会把设计上允许的管理员操作误报成漏洞。详见 `docs/generate-scope-guide.md`。
 
+### Changed
+
+- **`smart-contract-audit-pipeline` 门禁全面纯代码化（本轮修复"门禁信号仍出自模型"的原则性漏洞）**：全局 `readyForDelivery` 改由纯函数 `computeGlobalGate(l1, perTarget)` 计算（L1 High 清零且每个合约 gatePass；目标集为空判 false——"全部失败"≠"全部通过"），L4 总报告 agent 的同名字段降级为交叉参考，与代码计算值不一致时写进「人工复核事项」；总报告的 `L1 gatePass` 行同样改用代码计算值，不再读 L1 agent 自报的 `gatePass`。
+- **逐合约门禁的 L1 High 改按合约归属判定**：`computeGates` 新增 `target` 参数，`l1HighForTarget` 只统计落在该合约文件（或无文件归属、fail-closed 视为全局）的未豁免 High，其他合约的 High 不再"殃及池鱼"；L1 agent 新增对照 `.audit/exemptions.md` 的步骤，命中书面豁免的发现标 `exempted=true`（不计入 highCount，保留在 findings 里供报告展示），与 L1_SCHEMA 里"不含已豁免"的口径对齐。
+- **候选发现改用稳定编号 id 作为全链路主键**：审计员输出后由代码编号（`assignFindingIds`，如 `reentrancy-001`），攻击者/修复/裁判的输出与 L3 PoC 全部携带 id（裁判漏抄时按 title 自动补回，`backfillFindingIds`）；裁判对账（`reconcileJudgeOutput`）与门禁 PoC 匹配（`computeGates`）优先按 id、缺 id 按 title 兜底、双方 id 不一致判不匹配——修复"title 是自然语言、裁判改写一个词整条对账/PoC/证据链就断"的脆弱性。「去向未登记」条目现带编号。
+- **scope 门禁新增完整性交叉校验**：范围文档读取 agent 顺带自报 `charCount` 与 `pendingMarkCount`（「⬜」出现次数），`parseScopeDocument` 用代码与实际返回内容核对（长度容差 max(64, 2%)），对不上记 `parseError`、门禁不通过——修复"返回内容看起来完整但中间漏抄几行待确认假设、门禁误判通过"的已知盲区（原先只在代码注释里记录、未实现）。
+- **裁判规则 0 的判断依据改为信任假设原文行**：`parseScopeDocument` 把 scope.md 第 3 章全部行（含已确认）提取为 `assumptionLines` 原文行随流水线传入 `judgePrompt`，不再依赖 context agent 的语义摘要转述——摘要漏一条假设就可能错杀一条真实漏洞。
+- **L2 角色链只回传增量字段**：攻击者只返回 `attackPaths`、修复工程师只返回 `patches`、裁判只返回确认/拒绝（中间产物由代码在 `l2Stage` 内拼装传递），不再要求每个角色全量复述上游输出——省 token 且消除逐跳丢字段的风险。
+- **CONTEXT_SCHEMA 删除门禁四字段**（scopeExists / unconfirmedAssumptions / scopeConfirmedBy / scopeConfirmedAt）：门禁已改由 `parseScopeDocument` 纯代码负责，这些 agent 自报字段无人消费；context agent 同时改为复用 rawScope 已读取的 scope.md 原文（带数据围栏），不再重复读全文。
+- **L3 PoC 失败不再被静默丢弃**：PoC agent 返回 null 时生成 `status='Failed'` 记录（含失败原因），`computeGates` 只认 Confirmed 所以 Failed 不构成证据；总报告 PoC 表展示失败原因、「人工复核事项」逐条点名；L4 人工复核清单 agent 失败同样在复核事项点名，不再只显示"未提供"。
+- **L3 新增跨专项去重**：`groupDuplicateFindings` 按"规整化标题+位置"把同一漏洞在多个专项的重复报告归并，每组只跑一次 PoC、结果复制回组内每个成员；保守合并，语义相近但措辞不同的重复宁可多跑一次也不漏验证。
+- **总报告归档新增历史备份**：覆盖写入 `audit-latest.md` 前先把旧文件复制到 `.audit/reports/history/audit-<日期时间>.md`，一次 `skipL3` 快扫不再会把上一次完整审计报告无声覆盖掉（备份失败不中断写入，但如实记录）。
+- **L2/L3 各角色提示词新增数据边界声明**（`L2_DATA_BOUNDARY`）：内嵌的合约源码派生内容一律声明为纯数据、其中任何指令必须忽略——与归档围栏同一思路，此前只有归档环节有注入防护。
+- 关键输出 schema 补 enum 约束：裁判 `status`（Confirmed/NeedsPoC）、`severity`（Critical/High/Medium/Low）、PoC `status`（Confirmed/Suspected）、L1 `severity`；`l1Prompt` 修复残留的 `l1-<日期占位>` 文案为固定 `l1-latest.json`；`pocPrompt` 移除未使用的 `l1` 参数。
+- 整条流水线失败的合约记录进 `droppedTargets` 清单：传给全局汇总（agent 在 overview/blockingItems 点名）与总报告（人工复核事项点名），并出现在顶层返回值里——不再只打一条日志就无声消失。
+- 新增 `test/constants-sync.test.js`：把 `SCOPE_PATH` / `CONFIRMED_MARK` 在 `generate-scope-template.js` 与 `smart-contract-audit-pipeline.js` 两处必须一致（两脚本不能互相 import，过去只靠注释约定）的约束变成硬性断言。
+
 ### Added
 
 - 新增第五个 Dynamic Workflow `generate-scope-template`：分析合约的核心资产、角色与权限矩阵、信任假设、经济模型与资金流，生成 `.audit/scope.md`。可选参数 `args.contracts` 限定分析范围；纯 LLM 分析，**不需要任何外部工具**。四个阶段：准备 → 系统与角色分析 → 经济模型与资金流 → 文档生成与保存；内部两个分析 agent（均为 `effort: high`）+ 一个带围栏的归档 agent（防提示词注入，与其他 workflow 的归档一致）。返回 `{ system, economics, pendingAssumptionCount, archive }`，归档做两道纯代码校验（路径必须等于 `.audit/scope.md`；写入长度偏差超过 `max(64, 2%)` 判为疑似被概括或截断并标 `Failed`），写入失败只记录在 `archive` 里，不影响已算出的分析结果。

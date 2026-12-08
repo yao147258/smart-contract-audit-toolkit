@@ -125,11 +125,11 @@ ${rows.map(r => `| ${r[0]} | ${r[1]} | 占位 | 占位 | 需人工判断 | ${r[2
 test('parseScopeDocument：文件不存在时 scopeExists 为 false，不解析任何内容', () => {
   assert.deepEqual(
     parseScopeDocument({ exists: false, content: '' }),
-    { scopeExists: false, unconfirmedAssumptions: [], scopeConfirmedBy: '', scopeConfirmedAt: '', parseError: '' }
+    { scopeExists: false, unconfirmedAssumptions: [], assumptionLines: [], scopeConfirmedBy: '', scopeConfirmedAt: '', parseError: '' }
   )
   assert.deepEqual(
     parseScopeDocument(null),
-    { scopeExists: false, unconfirmedAssumptions: [], scopeConfirmedBy: '', scopeConfirmedAt: '', parseError: '' }
+    { scopeExists: false, unconfirmedAssumptions: [], assumptionLines: [], scopeConfirmedBy: '', scopeConfirmedAt: '', parseError: '' }
   )
 })
 
@@ -196,4 +196,39 @@ test('主流程：门禁依据改为 parseScopeDocument 解析的原始文档，
   // 签字人/签字日期的下游引用（总报告元信息、轨迹归档）也必须改用解析结果，不能继续用 context 的自报字段
   assert.doesNotMatch(main, /confirmedBy: context\.scopeConfirmedBy/)
   assert.doesNotMatch(main, /confirmedAt: context\.scopeConfirmedAt/)
+})
+
+test('parseScopeDocument：assumptionLines 逐行保留第 3 章原文（含状态），供裁判规则 0 使用', () => {
+  const parsed = parseScopeDocument({ exists: true, content: sampleScopeMarkdown({
+    rows: [['owner (多签)', '假定不作恶', CONFIRMED_MARK], ['Chainlink', '假定喂价准确', '⬜ 待人工确认']],
+  }) })
+  assert.deepEqual(parsed.assumptionLines, [
+    'owner (多签)：假定不作恶（状态：✅ 已确认）',
+    'Chainlink：假定喂价准确（状态：⬜ 待人工确认）',
+  ])
+})
+
+test('parseScopeDocument：返回内容与自报字符数偏差过大时记 parseError（疑似截断/漏抄，不等同于已签字原文）', () => {
+  const content = sampleScopeMarkdown()
+  const ok = parseScopeDocument({ exists: true, content, charCount: content.length })
+  assert.equal(ok.parseError, '')
+
+  const truncated = parseScopeDocument({ exists: true, content, charCount: content.length + 500 })
+  assert.match(truncated.parseError, /字符数/)
+})
+
+test('parseScopeDocument：自报的待确认标记计数与原文不符时记 parseError（防漏抄待确认行）', () => {
+  const content = sampleScopeMarkdown({ rows: [['owner', '假定不作恶', '⬜ 待人工确认']] })
+  const ok = parseScopeDocument({ exists: true, content, pendingMarkCount: 1 })
+  assert.equal(ok.parseError, '')
+
+  const bad = parseScopeDocument({ exists: true, content, pendingMarkCount: 0 })
+  assert.match(bad.parseError, /⬜/)
+})
+
+test('rawScopePrompt 要求 agent 顺带自报字符数与待确认标记计数（交叉校验的输入来源）', () => {
+  const start = workflowSource.indexOf('function rawScopePrompt(')
+  const body = workflowSource.slice(start, workflowSource.indexOf('\n}\n', start))
+  assert.match(body, /charCount/)
+  assert.match(body, /pendingMarkCount/)
 })

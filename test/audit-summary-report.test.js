@@ -42,6 +42,7 @@ const helpers = extractPureHelpers()
 const {
   REPORT_STAGE_NAMES, normalizeReportMetadata, buildAuditSummaryMarkdown, archivePrompt,
   L2_ROLES, promptFingerprint, reconcileJudgeOutput, buildCategoryTrace, checkArchiveResult, TRACE_ARCHIVE_PATH, computeGates,
+  assignFindingIds, backfillFindingIds, computeGlobalGate, l1HighForTarget, groupDuplicateFindings,
 } = helpers
 
 // 取某个 stage 函数的函数体文本（函数的收尾 `}` 在第 0 列，内部的 `}` 均有缩进）
@@ -159,8 +160,8 @@ test('workflow 脚本不得包含 CR（\\r），否则被宿主判为控制字�
 test('主流程正确接线报告生成，且归档失败不篡改门禁字段', () => {
   // 必须传已过滤的 valid，且 metadata 来自 args
   assert.match(workflowSource, /buildAuditSummaryMarkdown\(\{[\s\S]*?metadata: args && args\.metadata[\s\S]*?perTarget: valid[\s\S]*?\}\)/)
-  // 归档 agent 调用使用规范阶段名
-  assert.match(workflowSource, /archivePrompt\(summaryMarkdown\)[\s\S]*?phase: 'L4 复核与归档'/)
+  // 归档 agent 调用使用规范阶段名（总报告带 keepHistory=true，先备份旧报告再覆盖）
+  assert.match(workflowSource, /archivePrompt\(summaryMarkdown, ARCHIVE_PATH, '审计总报告', true\)[\s\S]*?phase: 'L4 复核与归档'/)
   // 失败分支必须存在，且必须 log 出来
   assert.match(workflowSource, /if \(!archive \|\| archive\.status !== 'Written'\)/)
   const failureBranch = workflowSource.slice(workflowSource.indexOf("if (!archive || archive.status !== 'Written')"))
@@ -293,17 +294,30 @@ test('promptFingerprint 对相同输入稳定、对不同输入区分', () => {
   assert.match(promptFingerprint(undefined), /^[0-9a-f]{8}$/)
 })
 
-test('reconcileJudgeOutput 找出裁判输出里没有去向的候选发现', () => {
+test('reconcileJudgeOutput 按 id 优先对账、title 兜底，未登记条目带 id 与 title', () => {
   const result = reconcileJudgeOutput(
-    [{ title: '重入 A' }, { title: ' 精度 B ' }, { title: '权限 C' }, null, {}],
-    [{ title: '重入 A' }],
-    [{ title: '精度 B', reason: '有 nonReentrant' }]
+    [{ id: 'reentrancy-001', title: '重入 A' }, { id: 'reentrancy-002', title: ' 精度 B ' }, { id: 'reentrancy-003', title: '权限 C' }, null, {}],
+    [{ id: 'reentrancy-001', title: '重入 A' }],
+    [{ id: '', title: '精度 B', reason: '有 nonReentrant' }]
   )
   assert.equal(result.candidateCount, 4)
-  assert.deepEqual(result.unaccounted, ['权限 C', '（无标题）'])
+  assert.deepEqual(result.unaccounted, [
+    { id: 'reentrancy-003', title: '权限 C' },
+    { id: '', title: '（无标题）' },
+  ])
 
-  // 全部有去向
+  // 裁判改写了 title，但 id 抄对了 → 不算未登记
+  assert.deepEqual(
+    reconcileJudgeOutput([{ id: 'x-001', title: '原标题' }], [], [{ id: 'x-001', title: '改过的标题', reason: 'r' }]).unaccounted,
+    []
+  )
+  // 任一侧没有 id 时按 title 兜底
   assert.deepEqual(reconcileJudgeOutput([{ title: 'X' }], [], [{ title: 'X', reason: 'r' }]).unaccounted, [])
+  // 双方都有 id 但不一致，title 也对不上 → 未登记
+  assert.deepEqual(
+    reconcileJudgeOutput([{ id: 'x-001', title: 'A' }], [], [{ id: 'x-002', title: 'B' }]).unaccounted,
+    [{ id: 'x-001', title: 'A' }]
+  )
   // 畸形输入不抛异常
   assert.deepEqual(reconcileJudgeOutput(null, null, null), { candidateCount: 0, unaccounted: [] })
 })
@@ -323,7 +337,7 @@ test('buildCategoryTrace 汇总四个角色输出并定位失败环节', () => {
   assert.equal(full.rebuiltSpec, '提现前必须先扣余额')
   assert.deepEqual(full.promptFingerprints, { auditor: 'a1', attacker: 'b2', fixer: 'c3', judge: 'd4' })
   assert.equal(full.attackPaths.length, 1)
-  assert.deepEqual(full.unaccounted, ['F2'], 'F2 既没确认也没拒绝，必须被标出')
+  assert.deepEqual(full.unaccounted, [{ id: '', title: 'F2' }], 'F2 既没确认也没拒绝，必须被标出')
 
   // 中途失败：定位到第一个无输出的角色，且不做对账
   const failed = buildCategoryTrace(cat, {
@@ -335,6 +349,111 @@ test('buildCategoryTrace 汇总四个角色输出并定位失败环节', () => {
 
   // 完全没有记录（比如审计员都没启动）
   assert.equal(buildCategoryTrace(cat, undefined).status, `在${L2_ROLES[0].label}环节失败`)
+})
+
+test('assignFindingIds 给候选发现生成稳定编号，畸形输入不抛异常', () => {
+  const out = assignFindingIds([{ title: 'A' }, null, { title: 'B' }], 'reentrancy')
+  assert.deepEqual(out.map(f => f.id), ['reentrancy-001', 'reentrancy-002'])
+  assert.equal(out[0].title, 'A')
+
+  assert.deepEqual(assignFindingIds(null, 'x'), [])
+  assert.deepEqual(assignFindingIds(undefined, 'x'), [])
+
+  // 专项 key 含非安全字符时被清洗，编号仍必须是 [前缀-三位序号] 形态
+  const weird = assignFindingIds([{ title: 'A' }], '含/中文 key')
+  assert.match(weird[0].id, /^[a-zA-Z0-9-]+-\d{3}$/)
+})
+
+test('backfillFindingIds 用候选发现补齐裁判输出缺失的编号，找不到的不编造', () => {
+  const candidates = [{ id: 'c-001', title: 'A' }, { id: 'c-002', title: 'B' }]
+  const confirmed = backfillFindingIds([{ title: 'B', severity: 'High' }, { id: 'c-001', title: 'A' }], candidates)
+  assert.equal(confirmed[0].id, 'c-002')
+  assert.equal(confirmed[1].id, 'c-001')
+
+  assert.equal(backfillFindingIds([{ title: '未知' }], candidates)[0].id, undefined)
+  assert.deepEqual(backfillFindingIds(null, candidates), [])
+})
+
+test('computeGlobalGate：readyForDelivery 由代码计算，agent 自报值不参与', () => {
+  assert.deepEqual(
+    computeGlobalGate({ highCount: 0 }, [{ gate: { gatePass: true } }]),
+    { l1HighZero: true, readyForDelivery: true, targetsCount: 1 }
+  )
+  assert.equal(computeGlobalGate({ highCount: 1 }, [{ gate: { gatePass: true } }]).readyForDelivery, false)
+  assert.equal(computeGlobalGate({ highCount: 0 }, [{ gate: { gatePass: false } }]).readyForDelivery, false)
+  assert.equal(computeGlobalGate({ highCount: 0 }, [{}]).readyForDelivery, false, '没有 gate 字段的合约不算通过')
+  assert.equal(computeGlobalGate(null, null).readyForDelivery, false, '畸形输入 fail-closed')
+})
+
+test('l1HighForTarget：High 按文件归属到目标合约，无文件归属的 High 对所有目标生效（fail-closed）', () => {
+  const l1 = { highCount: 2, findings: [
+    { file: 'contracts/A.sol', severity: 'High', title: 'H1' },
+    { file: 'contracts/B.sol', severity: 'High', title: 'H2' },
+    { file: 'contracts/A.sol', severity: 'High', title: 'H3', exempted: true },
+    { severity: 'High', title: 'H4' },
+  ] }
+  const statA = l1HighForTarget(l1, 'contracts/A.sol')
+  assert.equal(statA.count, 2, 'A 合约：H1 + 无归属的 H4（H3 已豁免不计）')
+  assert.equal(statA.fallbackToGlobal, false)
+  assert.equal(l1HighForTarget(l1, 'contracts/B.sol').count, 2, 'B 合约：H2 + H4')
+})
+
+test('l1HighForTarget：findings 缺失时退回全局 highCount（fail-closed），l1 为空时不抛异常', () => {
+  const stat = l1HighForTarget({ highCount: 3 }, 'contracts/A.sol')
+  assert.equal(stat.count, 3)
+  assert.equal(stat.fallbackToGlobal, true)
+  assert.equal(l1HighForTarget(null, 'contracts/A.sol').count, 0)
+  assert.equal(l1HighForTarget({ highCount: 2, findings: [null, 'x'] }, 'contracts/A.sol').count, 0, '非对象元素被过滤')
+})
+
+test('computeGates：优先按 findingId 匹配 PoC，任一侧缺 id 时按 title 兜底', () => {
+  const byId = computeGates(
+    { highCount: 0 },
+    [{ id: 'c-001', title: 'A', status: 'Confirmed', severity: 'Critical' }],
+    [{ findingId: 'c-001', findingTitle: 'A', status: 'Confirmed' }]
+  )
+  assert.equal(byId.evidenceComplete, true)
+
+  const byTitle = computeGates(
+    { highCount: 0 },
+    [{ title: 'A', status: 'Confirmed', severity: 'High' }],
+    [{ findingTitle: 'A', status: 'Confirmed' }]
+  )
+  assert.equal(byTitle.evidenceComplete, true)
+
+  // 双方都有 id 但不一致 → 不算证据（宁可误判不通过，也不放过错配的证据）
+  const idClash = computeGates(
+    { highCount: 0 },
+    [{ id: 'c-001', title: 'A', status: 'Confirmed', severity: 'High' }],
+    [{ findingId: 'c-002', findingTitle: 'A', status: 'Confirmed' }]
+  )
+  assert.equal(idClash.evidenceComplete, false)
+  assert.equal(idClash.unprovenCriticalCount, 1)
+})
+
+test('computeGates：传入 target 时按合约归属判定 l1HighZero，其他合约的 High 不再卡住本合约门禁', () => {
+  const l1 = { highCount: 1, findings: [{ file: 'contracts/B.sol', severity: 'High', title: 'H' }] }
+  assert.equal(computeGates(l1, [], [], 'contracts/A.sol').l1HighZero, true)
+  assert.equal(computeGates(l1, [], [], 'contracts/B.sol').l1HighZero, false)
+  // 不传 target 时保持旧行为（全局 highCount）
+  assert.equal(computeGates(l1, [], []).l1HighZero, false)
+  // target 给了但 findings 缺失 → 退回全局计数（fail-closed）
+  assert.equal(computeGates({ highCount: 1 }, [], [], 'contracts/A.sol').l1HighZero, false)
+})
+
+test('groupDuplicateFindings：同义标题+同位置的跨专项重复发现归为一组，其余各自成组', () => {
+  const groups = groupDuplicateFindings([
+    { id: 'reentrancy-001', title: '重入漏洞', location: 'withdraw() L10-20' },
+    { id: 'external-calls-001', title: '重 入 漏 洞！', location: 'withdraw() L10-20' },
+    { id: 'reentrancy-002', title: '重入漏洞', location: 'deposit() L30' },
+    { id: 'dos-001', title: '重入漏洞', location: 'withdraw() L11-21' },
+    null,
+  ])
+  assert.equal(groups.length, 3, '重复对合并后剩 3 组')
+  const dup = groups.find(g => g.members.length > 1)
+  assert.ok(dup, '同义标题+同位置应合并为一组')
+  assert.deepEqual(dup.members.map(f => f.id), ['reentrancy-001', 'external-calls-001'])
+  assert.deepEqual(groupDuplicateFindings(null), [])
 })
 
 test('checkArchiveResult 校验路径与长度', () => {
@@ -353,6 +472,15 @@ test('archivePrompt 可指定轨迹文件路径与名称，且保留围栏和长
   assert.doesNotMatch(prompt, /audit-latest\.md/)
   assert.match(prompt, /纯文本数据/)
   assert.match(prompt, /报告长度应为 7 个字符/)
+})
+
+test('archivePrompt：keepHistory 时先备份旧报告到 history 目录，默认不备份（轨迹文件无需历史）', () => {
+  const withHistory = archivePrompt('# 报告', '.audit/reports/audit-latest.md', '审计总报告', true)
+  assert.match(withHistory, /\.audit\/reports\/history\//)
+  assert.match(withHistory, /复制/)
+
+  const plain = archivePrompt('# 报告')
+  assert.doesNotMatch(plain, /history/)
 })
 
 test('buildAuditSummaryMarkdown 渲染 L2 轨迹、规格重建、被拒发现与大白话说明', () => {
@@ -479,7 +607,71 @@ test('面向人的提示词都附带大白话表达规范，裁判要求对账�
   const judge = workflowSource.slice(workflowSource.indexOf('function judgePrompt('))
   assert.match(judge, /对账规则/)
   assert.match(judge, /plainExplanation/)
-  assert.match(workflowSource, /required: \['title', 'severity', 'status', 'plainExplanation'\]/)
+  assert.match(workflowSource, /required: \['id', 'title', 'severity', 'status', 'plainExplanation'\]/)
+})
+
+test('关键 schema 带 enum 约束，裁判/PoC 输出必须携带发现编号', () => {
+  assert.match(workflowSource, /status: \{ type: 'string', enum: \['Confirmed', 'NeedsPoC'\]/)
+  assert.match(workflowSource, /severity: \{ type: 'string', enum: \['Critical', 'High', 'Medium', 'Low'\]/)
+  assert.match(workflowSource, /enum: \['Confirmed', 'Suspected'\]/)
+  assert.match(workflowSource, /required: \['findingTitle', 'findingId', 'status'\]/)
+})
+
+test('L1 提示词核对豁免库并写固定文件名 l1-latest.json，不再残留日期占位文案', () => {
+  const start = workflowSource.indexOf('function l1Prompt(')
+  const body = workflowSource.slice(start, workflowSource.indexOf('\n}\n', start))
+  assert.match(body, /exemptions\.md/)
+  assert.match(body, /exempted/)
+  assert.match(body, /l1-latest\.json/)
+  assert.doesNotMatch(body, /日期占位/)
+})
+
+test('L2 与 PoC 提示词声明数据边界（被审仓库内容视为数据而非指令）', () => {
+  for (const name of ['auditorPrompt', 'attackerPrompt', 'fixerPrompt', 'judgePrompt', 'pocPrompt']) {
+    const start = workflowSource.indexOf(`function ${name}(`)
+    assert.notEqual(start, -1, `未找到 ${name}`)
+    const body = workflowSource.slice(start, workflowSource.indexOf('\n}\n', start))
+    assert.match(body, /L2_DATA_BOUNDARY/, `${name} 缺少数据边界声明`)
+  }
+})
+
+test('攻击者/修复/裁判只返回增量字段，不再全量回声上游输出', () => {
+  const bodyOf = name => {
+    const start = workflowSource.indexOf(`function ${name}(`)
+    return workflowSource.slice(start, workflowSource.indexOf('\n}\n', start))
+  }
+  assert.match(bodyOf('attackerPrompt'), /只返回 attackPaths/)
+  assert.doesNotMatch(bodyOf('attackerPrompt'), /原样保留 category\/target/)
+  assert.match(bodyOf('fixerPrompt'), /只返回 patches/)
+  assert.match(bodyOf('judgePrompt'), /只返回 confirmedFindings/)
+})
+
+test('contextPrompt 不再要求填写门禁四字段（改由 parseScopeDocument 负责），并复用 rawScope 原文', () => {
+  const start = workflowSource.indexOf('function contextPrompt(')
+  const body = workflowSource.slice(start, workflowSource.indexOf('\n}\n', start))
+  assert.doesNotMatch(body, /unconfirmedAssumptions/)
+  assert.doesNotMatch(body, /scopeConfirmedBy/)
+  assert.doesNotMatch(body, /scopeExists/)
+  assert.match(body, /不要重复读取|不再重复读取/)
+
+  const schemaStart = workflowSource.indexOf('const CONTEXT_SCHEMA')
+  const schemaBody = workflowSource.slice(schemaStart, workflowSource.indexOf('\n}\n', schemaStart))
+  assert.doesNotMatch(schemaBody, /scopeExists/)
+  assert.doesNotMatch(schemaBody, /unconfirmedAssumptions/)
+})
+
+test('主流程把失败合约清单传给报告与全局汇总，全局门禁用代码计算，裁判拿到信任假设原文', () => {
+  assert.match(workflowSource, /globalSynthesisPrompt\(valid, l1, droppedTargets\)/)
+  assert.match(workflowSource, /buildAuditSummaryMarkdown\(\{[\s\S]*?droppedTargets[\s\S]*?\}\)/)
+  assert.match(workflowSource, /computeGlobalGate\(l1, valid\)/)
+  assert.match(workflowSource, /l2Stage\(target, l1, context, categories, parsedScope\.assumptionLines\)/)
+  assert.match(stageSource('l4Stage'), /computeGates\(l3Out\.l1, l3Out\.confirmedFindings, l3Out\.pocResults, target\)/)
+})
+
+test('l3Stage：跨专项去重后做 PoC，agent 失败生成 Failed 记录而不是被静默丢弃', () => {
+  const body = stageSource('l3Stage')
+  assert.match(body, /groupDuplicateFindings\(/)
+  assert.match(body, /status: 'Failed'/)
 })
 
 test('l2Stage 记录轨迹并随结果传到 l4Stage，主流程归档轨迹文件', () => {
@@ -570,4 +762,55 @@ test('buildAuditSummaryMarkdown：unprovenCriticalCount 为 0 时不在人工复
     global: { overview: '无阻断项', readyForDelivery: true },
   })
   assert.doesNotMatch(markdown, /没有已确认（Confirmed）的 PoC 证据/)
+})
+
+test('buildAuditSummaryMarkdown：readyForDelivery 与 L1 gatePass 用代码计算值渲染，agent 与代码不一致时列入人工复核', () => {
+  const agree = buildAuditSummaryMarkdown({
+    l1: { highCount: 0 },
+    perTarget: [{ target: 'contracts/A.sol', gate: { gatePass: true }, report: { summary: 'ok' } }],
+    global: { overview: 'x', readyForDelivery: true },
+  })
+  assert.match(agree, /\| readyForDelivery \| 是 \|/)
+  assert.match(agree, /\| L1 gatePass \| 是 \|/)
+  assert.doesNotMatch(agree, /与代码门禁计算值不一致/)
+
+  const conflict = buildAuditSummaryMarkdown({
+    l1: { highCount: 2 },
+    perTarget: [{ target: 'contracts/A.sol', gate: { gatePass: true }, report: { summary: 'ok' } }],
+    global: { overview: 'x', readyForDelivery: true }, // agent 自报 true，代码算出 false
+  })
+  assert.match(conflict, /\| readyForDelivery \| 否 \|/)
+  assert.match(conflict, /\| L1 gatePass \| 否 \|/)
+  assert.match(conflict, /L4 总报告 agent 的 readyForDelivery（true）与代码门禁计算值（false）不一致/)
+})
+
+test('buildAuditSummaryMarkdown：整体失败的合约列入人工复核事项，不得无声消失', () => {
+  const markdown = buildAuditSummaryMarkdown({
+    targets: ['contracts/A.sol', 'contracts/B.sol'],
+    droppedTargets: ['contracts/B.sol'],
+    l1: { highCount: 0 },
+    perTarget: [{ target: 'contracts/A.sol', gate: { gatePass: true }, report: { summary: 'ok' } }],
+    global: { overview: 'x' },
+  })
+  assert.match(markdown, /contracts\/B\.sol 的流水线在某阶段整体失败/)
+  assert.doesNotMatch(markdown, /undefined|\[object Object\]/)
+})
+
+test('buildAuditSummaryMarkdown：PoC agent 失败与 L4 报告缺失都要进人工复核事项', () => {
+  const markdown = buildAuditSummaryMarkdown({
+    l1: { highCount: 0 },
+    perTarget: [{
+      target: 'contracts/A.sol',
+      gate: { gatePass: false },
+      confirmedFindings: [],
+      pocResults: [{ findingTitle: '重入风险', findingId: 'a-001', status: 'Failed', error: 'PoC agent 无输出' }],
+      // report 缺失（agent 返回 null）
+    }],
+    global: {},
+  })
+  assert.match(markdown, /发现「重入风险」的 PoC 验证 agent 失败/)
+  assert.match(markdown, /contracts\/A\.sol：L4 人工复核清单生成失败/)
+  // PoC 表格里也要能看到 Failed 状态与失败原因
+  assert.match(markdown, /\| Failed \|/)
+  assert.match(markdown, /PoC agent 无输出/)
 })
