@@ -68,12 +68,14 @@ function scopeList(values) {
 
 // 表格渲染的统一入口：空数组时输出一整行占位，避免生成"有表头没内容"的空表——
 // 人工看到空表会误以为"这一项不存在"，看到占位行才知道"这里需要补"。
-function scopeTable(header, divider, rows, columnCount) {
+// emptyCells 允许个别表格用不同语义的占位（如 out of scope 空是"没有文件被排除"，不是缺数据）。
+function scopeTable(header, divider, rows, columnCount, emptyCells) {
   const lines = [header, divider]
   if (rows.length) {
     lines.push(...rows)
   } else {
-    lines.push(`| ${new Array(columnCount).fill('待人工补充').join(' | ')} |`)
+    const filler = Array.isArray(emptyCells) && emptyCells.length ? emptyCells : new Array(columnCount).fill('待人工补充')
+    lines.push(`| ${filler.join(' | ')} |`)
   }
   return lines
 }
@@ -498,9 +500,13 @@ function renderGlossary(...sources) {
       permissions.map(p => {
         const fns = scopeList(p.functions)
         // 纯函数名（如 setFee）套反引号；已写成"大白话（函数名）"的原样输出，避免整段被渲染成代码
+        // 空数组区分两种语义：noPrivilegedFunctions=true 是"核实过、确认没有"，渲染成"无"；
+        // 否则是"没查到/缺数据"，保持"待人工补充"，不误导签字人回头找不存在的函数
         const rendered = fns.length
           ? fns.map(fn => /^[\w$.]+(\(.*\))?$/.test(String(fn).trim()) ? '`' + scopeCell(fn) + '`' : scopeCell(fn)).join('、')
-          : '待人工补充'
+          : p.noPrivilegedFunctions === true
+            ? '无'
+            : '待人工补充'
         return `| ${scopeCell(p.role)} | ${scopeCell(p.contract)} | ${rendered} | ${scopeCell(p.note)} |`
       }),
       4
@@ -574,7 +580,8 @@ function renderGlossary(...sources) {
       '| 路径 | 排除原因 |',
       '|---|---|',
       outOfScope.map(o => `| ${scopeCell(o.path)} | ${scopeCell(o.reason)} |`),
-      2
+      2,
+      ['无', '无文件被排除']
     ),
     '',
     ...renderDocCheckChapter(docCheck),
@@ -662,6 +669,7 @@ const SYSTEM_ANALYSIS_SCHEMA = {
           role: { type: 'string' },
           contract: { type: 'string', description: '合约相对路径' },
           functions: { type: 'array', items: { type: 'string' }, description: '该角色可调用的特权函数名' },
+          noPrivilegedFunctions: { type: 'boolean', description: '该角色在本合约内确实没有任何会改状态的特权函数时填 true；没查到或不确定就不要填，留待人工补充' },
           note: { type: 'string', description: '如是否有时锁、是否可暂停、是否影响资金' },
         },
         required: ['role', 'contract', 'functions'],
@@ -986,7 +994,7 @@ ${requirementsBlock(requirements)}
 1. **系统概述**：2-4 句话讲清这套合约在做什么生意（借贷/AMM/质押/NFT 市场…）。文档里有描述的以文档为准，并和代码核对；
 2. **核心资产**：识别系统里有价值、值得被攻击的东西——代币余额、原生 ETH、份额/凭证、治理投票权、特权本身。写清楚它存在哪个合约的哪个状态变量里、属于谁、什么条件下能被取走；
 3. **角色**：每个角色一行，实地从 modifier、AccessControl 的 role 常量、require(msg.sender == x) 里提取，不要凭常识预设"应该有个 owner"。文档里写了角色由谁持有（如"由 3/5 多签持有"）的，填进 holder 并注明出自文档；
-4. **权限矩阵**：同一角色在同一合约里的特权函数合并为一行，functions 里每个函数写成"大白话（\`函数名\`）"；只列会改状态的函数，view/pure 不列。note 里标出是否影响资金、是否有时锁、是否可暂停；
+4. **权限矩阵**：同一角色在同一合约里的特权函数合并为一行，functions 里每个函数写成"大白话（\`函数名\`）"；只列会改状态的函数，view/pure 不列。note 里标出是否影响资金、是否有时锁、是否可暂停。若某角色在该合约内确实没有任何会改状态的特权函数（如工厂的 owner 全合约没有 onlyOwner），返回空 functions 并置 noPrivilegedFunctions: true；如果只是没查到或不确定，返回空 functions 但**不要**填 true，留给人工补充；
 5. **信任假设**：这是本次分析最重要的产出，也是人工唯一需要逐条签字的部分，所以必须少而精。列出"这套代码在什么前提成立时才是安全的"：
    - 同一主体的同类假设合并成一条（如"owner 不作恶""owner 私钥安全""owner 不乱改参数"合并为"owner 由可信的人持有并谨慎操作"），总数不超过 15 条，按影响资金的严重程度从高到低排；
    - 每条必须填 impactIfBroken（不成立时最坏会发生什么，具体到"谁的钱会怎样"）和 howToVerify（签字人具体去哪里查、查什么，能照着做）；

@@ -137,6 +137,40 @@ test('buildScopeMarkdown 转义单元格内的竖线与换行，避免打乱表�
   assert.match(markdown, /第一行<br>第二行/)
 })
 
+test('权限矩阵区分「确认无特权函数」与「数据缺失」', () => {
+  const markdown = buildScopeMarkdown({
+    system: {
+      permissions: [
+        { role: 'owner', contract: 'F.sol', functions: [], noPrivilegedFunctions: true, note: '全合约没有 onlyOwner 函数' },
+        { role: 'operator', contract: 'N.sol', functions: [], note: '未核实' },
+      ],
+    },
+  })
+
+  // 确认没有：模型核实过并显式声明，渲染为「无」，不能误导签字人回头找不存在的函数
+  assert.match(markdown, /\| owner \| F\.sol \| 无 \| 全合约没有 onlyOwner 函数 \|/)
+  // 数据缺失：没核实过，保持「待人工补充」
+  assert.match(markdown, /\| operator \| N\.sol \| 待人工补充 \| 未核实 \|/)
+})
+
+test('out of scope 为空时输出「无文件被排除」而不是待人工补充', () => {
+  const markdown = buildScopeMarkdown({})
+
+  // 没有任何文件被排除是合法结论，不是缺数据
+  assert.match(markdown, /### 排除在外（out of scope）/)
+  assert.match(markdown, /\| 无 \| 无文件被排除 \|/)
+})
+
+test('系统分析 schema 与提示词包含 noPrivilegedFunctions 规则', () => {
+  // schema 里有可选布尔字段，语义是"核实过、确认没有才填 true"
+  assert.match(workflowSource, /noPrivilegedFunctions/)
+  assert.match(workflowSource, /确实没有任何会改状态的特权函数时填 true/)
+  assert.match(workflowSource, /没查到或不确定就不要填/)
+  // 提示词写清「确认没有 → true；没查到/不确定 → 不要填，留给人工补充」
+  assert.match(workflowSource, /返回空 functions 并置 noPrivilegedFunctions: true/)
+  assert.match(workflowSource, /留给人工补充/)
+})
+
 test('workflow 静态声明固定六阶段并保留顶层 phase 顺序', () => {
   const STAGE_NAMES = ['准备', '文档收集', '系统与角色分析', '经济模型与资金流', '文档与代码对照', '文档生成与保存']
   assert.deepEqual(
