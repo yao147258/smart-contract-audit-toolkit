@@ -16,6 +16,9 @@
 //   }}) ）
 // 建议节奏：merge to main 后 / 每周定时（可配合 CronCreate 做成周期任务），不建议每个 PR 都跑——
 // 太慢，长程 fuzz 更适合排在"每周"而不是"每个PR"档位。
+// 状态约定（证据下移）：引擎 agent 只回传 installed/termination/rawExcerpt/counterexample 等执行证据，
+// Passed/Falsified/Inconclusive、综合状态、计数、阻断项与人工复核事项全部由本文件的纯函数推导，
+// 不采信模型自报的状态或数字；归档 agent 也只用 EXISTS/MISSING、更新行原文等证据证明"确实写了"。
 
 export const meta = {
   name: 'invariant-fuzz-campaign',
@@ -29,8 +32,8 @@ export const meta = {
   ],
 }
 
-// ==== BEGIN INVARIANT FUZZ REPORT PURE HELPERS (提取自本文件供 test/invariant-fuzz-report.test.js 用 eval 执行，禁止在此区块内使用 import/require/文件系统/网络) ====
-// 注意：本区块内的 `/*@export*/` 注释标记是测试提取符号的依据 —— test/invariant-fuzz-report.test.js 里的
+// ==== BEGIN INVARIANT FUZZ REPORT PURE HELPERS (提取自本文件供 test/invariant-fuzz-report.test.js 与 test/invariant-fuzz-evidence.test.js 用 eval 执行，禁止在此区块内使用 import/require/文件系统/网络) ====
+// 注意：本区块内的 `/*@export*/` 注释标记是测试提取符号的依据 —— 两个测试文件里的
 // extractPureHelpers() 用正则 /\/\*@export\*\/\s*(?:function|const)\s+(\w+)/g 收集要暴露给沙箱的符号名。
 // 一旦删掉这些标记，收集结果为空，helper 会全部变成 undefined，测试以 TypeError 失败。
 // 为什么用注释标记而不是 `export` 关键字（血泪，勿改回去）：
@@ -46,15 +49,204 @@ function listValue(values) {
   return Array.isArray(values) && values.length ? values : ['无']
 }
 
+function booleanCell(value) {
+  return value === true ? '是' : value === false ? '否' : '未提供'
+}
+
+function hasText(value) {
+  return typeof value === 'string' && value.trim() !== ''
+}
+
+// 原始证据在报告表格里只展示一段摘录，完整输出仍保留在运行日志中；
+// 截断后仍带明确提示，避免读者把摘录当成完整证据。
+function truncateEvidence(value, limit = 160) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (!text) return ''
+  // 按码点截断，避免把 emoji（如 Echidna 的 💥）切成半个代理对
+  const chars = Array.from(text)
+  return chars.length > limit ? `${chars.slice(0, limit).join('')}…（已截断，完整输出见运行日志）` : text
+}
+
+// 引擎原始输出里的成败标记。代码只拿它做"证据与自述是否对得上"的廉价校验：
+// 对不上时降级为 Inconclusive 交人工复核，绝不把无法确认的结果当通过。
+const FAILURE_MARKERS = /fail|falsif|violat|assert|break|counterexample|✗|\[fail\]/i
+const PASS_MARKERS = /test\s*limit|limit\s*reached|no\s*(failures?|broken)|passing|passed|\[pass\]/i
+
+// 把 agent 回传的"执行证据"推导成引擎状态。agent 不再自报状态，代码只认证据：
+// 只有 installed=true、终止原因明确、且原始输出与终止原因相符时才给出 Passed/Falsified；
+// 任何证据不足、工具异常、编译/配置/超时/崩溃一律 Inconclusive（未决，不能当通过）。
+/*@export*/ function deriveEngineStatus(evidence) {
+  const ev = evidence || {}
+  if (ev.installed !== true || ev.termination === 'not_installed') {
+    return { status: 'ToolUnavailable', reason: '工具未安装或不可用' }
+  }
+  const termination = typeof ev.termination === 'string' ? ev.termination : 'unknown'
+  const rawExcerpt = typeof ev.rawExcerpt === 'string' ? ev.rawExcerpt : ''
+  switch (termination) {
+    case 'counterexample': {
+      if (!hasText(ev.counterexample)) {
+        return { status: 'Inconclusive', reason: '声称发现反例，但没有提供完整可复现的调用序列' }
+      }
+      if (!hasText(rawExcerpt) || !FAILURE_MARKERS.test(rawExcerpt)) {
+        return { status: 'Inconclusive', reason: '声称发现反例，但原始输出中找不到失败标记，证据不足' }
+      }
+      return { status: 'Falsified', reason: '' }
+    }
+    case 'test_limit_reached': {
+      if (!hasText(rawExcerpt) || !PASS_MARKERS.test(rawExcerpt)) {
+        return { status: 'Inconclusive', reason: '声称跑满测试上限，但原始输出中找不到正常结束/通过标记，证据不足' }
+      }
+      return { status: 'Passed', reason: '' }
+    }
+    case 'compile_error':
+      return { status: 'Inconclusive', reason: '装置编译失败，本轮没有有效测试结果' }
+    case 'config_error':
+      return { status: 'Inconclusive', reason: '引擎配置错误，本轮没有有效测试结果' }
+    case 'crashed':
+      return { status: 'Inconclusive', reason: '引擎进程异常退出，本轮没有有效测试结果' }
+    case 'timeout':
+      return { status: 'Inconclusive', reason: '引擎执行超时，本轮没有跑完' }
+    default:
+      return { status: 'Inconclusive', reason: `引擎终止原因无法识别（${termination}），本轮结果不可用` }
+  }
+}
+
+// 综合状态只由引擎状态推导，不读 agent 自报：
+// 任一 Falsified → 阻断；有 Passed 且无 Falsified → 本轮通过；其余（含空结果）→ 未验证。
+/*@export*/ function deriveOverallStatus(engineResults) {
+  const list = (Array.isArray(engineResults) ? engineResults : []).filter(Boolean)
+  if (list.some(item => item.status === 'Falsified')) return 'Falsified'
+  if (list.some(item => item.status === 'Passed')) return 'PassedThisRound'
+  return 'Skipped'
+}
+
+// 引擎 agent 无输出时也要留下一条 Inconclusive 记录，不能让某个引擎静默消失：
+// 少跑一个引擎本身就是证据缺口，必须进入报告与人工复核。
+/*@export*/ function buildEngineResults(engines, evidenceList) {
+  const list = Array.isArray(evidenceList) ? evidenceList : []
+  return (Array.isArray(engines) ? engines : []).map((engine, index) => {
+    const evidence = list[index]
+    if (!evidence) {
+      return {
+        engine,
+        installed: false,
+        termination: 'unknown',
+        status: 'Inconclusive',
+        statusReason: '引擎 agent 无输出，本轮没有证据',
+      }
+    }
+    const derived = deriveEngineStatus(evidence)
+    // 引擎身份以调用方传入的 engine 为准，不让 agent 回传的字段把 echidna 的结果标成 medusa
+    return Object.assign({}, evidence, {
+      engine,
+      status: derived.status,
+      statusReason: derived.reason,
+    })
+  })
+}
+
+// 汇总计数、阻断项与人工复核事项全部由代码从引擎证据生成；
+// 不读 report.overallStatus，也不采信 agent 自报的任何计数。
+/*@export*/ function buildCampaignSummary(results, extraManualReviewItems = []) {
+  const list = (Array.isArray(results) ? results : []).filter(Boolean)
+  const decorated = list.map(item => {
+    const engineResults = Array.isArray(item.engineResults) ? item.engineResults.filter(Boolean) : []
+    return {
+      invariant: item.invariant || {},
+      engineResults,
+      report: item.report || {},
+      overallStatus: deriveOverallStatus(engineResults),
+    }
+  })
+  const falsified = decorated.filter(item => item.overallStatus === 'Falsified')
+  const passed = decorated.filter(item => item.overallStatus === 'PassedThisRound')
+  const skipped = decorated.filter(item => item.overallStatus === 'Skipped')
+  const idOf = item => item.invariant.id || '未提供'
+  const contractOf = item => item.invariant.contract || '未提供'
+
+  const blockingItems = falsified.map(item => {
+    const path = item.report.regressionTestPath
+    return `${idOf(item)}（${contractOf(item)}）：Falsified，回归测试 ${hasText(path) ? path : '未生成'}`
+  })
+  const skippedItems = skipped.map(item => `${idOf(item)}（${contractOf(item)}）：Skipped，未验证，不代表安全`)
+  const manualReviewItems = [
+    ...(Array.isArray(extraManualReviewItems) ? extraManualReviewItems.filter(Boolean) : []),
+    ...decorated.flatMap(item => {
+      const reportItems = Array.isArray(item.report.manualReviewItems) ? item.report.manualReviewItems.filter(Boolean) : []
+      // Inconclusive 引擎不能作为通过依据：即使另一引擎 Passed，也要让人工知道这条证据链不完整
+      const engineItems = item.engineResults
+        .filter(engineResult => engineResult.status === 'Inconclusive')
+        .map(engineResult => `${idOf(item)}：${engineResult.engine || '未知引擎'} 判定为 Inconclusive（${engineResult.statusReason || '未提供原因'}），该引擎结果不能作为通过依据`)
+      return [...reportItems, ...engineItems]
+    }),
+  ]
+
+  return {
+    total: decorated.length,
+    falsifiedCount: falsified.length,
+    passedCount: passed.length,
+    skippedCount: skipped.length,
+    blockingItems,
+    skippedItems,
+    manualReviewItems,
+  }
+}
+
+// 归档动作的纯代码校验：agent 只负责"写文件/改清单"，写没写对由代码核对证据。
+// 这些校验拦不住刻意伪造，但能拦住"声称做完、实际没做"和最常见的漏更新。
+/*@export*/ function validateArchiveEvidence(overallStatus, archived) {
+  const issues = []
+  const archive = archived || {}
+  if (overallStatus === 'Falsified') {
+    const path = typeof archive.regressionTestPath === 'string' ? archive.regressionTestPath.trim() : ''
+    if (!path) {
+      issues.push('Falsified 但归档结果未提供回归测试路径，反例可能没有留下可复跑的守门员')
+    } else if (!/EXISTS/.test(typeof archive.regressionTestEvidence === 'string' ? archive.regressionTestEvidence : '')) {
+      issues.push(`Falsified 的回归测试 ${path} 缺少存在性证据（期望验证命令输出 EXISTS），需人工确认文件真实存在`)
+    }
+    if (archive.invariantsMdUpdated !== true) {
+      issues.push('Falsified 但归档未声明更新 invariants.md 状态列')
+    }
+    const line = typeof archive.invariantsMdLineAfter === 'string' ? archive.invariantsMdLineAfter : ''
+    if (!/FAILED/.test(line)) {
+      issues.push('Falsified 但未返回包含 FAILED 的 invariants.md 状态行，需人工核对清单是否已更新')
+    }
+  } else if (overallStatus === 'PassedThisRound') {
+    if (archive.invariantsMdUpdated !== true) {
+      issues.push('PassedThisRound 但归档未声明更新 invariants.md 状态列')
+    }
+    const line = typeof archive.invariantsMdLineAfter === 'string' ? archive.invariantsMdLineAfter : ''
+    if (!/Fuzz通过本轮/.test(line)) {
+      issues.push('PassedThisRound 但未返回更新后的状态行（应包含「Fuzz通过本轮」），需人工核对 invariants.md')
+    }
+  } else if (overallStatus === 'Skipped' && archive.invariantsMdUpdated === true) {
+    issues.push('Skipped 条目不应修改 invariants.md 状态列，归档却声明已更新，需人工核对')
+  }
+  return issues
+}
+
 /*@export*/ function buildInvariantFuzzMarkdown(input = {}) {
   const runParams = input.runParams || {}
-  const global = input.global || {}
+  const summary = input.summary || {}
   const invariants = Array.isArray(input.invariants) ? input.invariants.filter(Boolean) : []
+  const manualReviewItems = Array.isArray(input.manualReviewItems) ? input.manualReviewItems.filter(Boolean) : []
+
+  // 综合状态与计数从代码推导的引擎状态再聚合一次，不采信调用方传入的 summary 数字——
+  // 即使上游误传，报告里的数字也不会与证据列自相矛盾。
+  const decorated = invariants.map(item => ({
+    invariant: item.invariant || {},
+    engineResults: Array.isArray(item.engineResults) ? item.engineResults.filter(Boolean) : [],
+    report: item.report || {},
+    overallStatus: deriveOverallStatus(item.engineResults),
+  }))
+  const falsifiedCount = decorated.filter(item => item.overallStatus === 'Falsified').length
+  const passedCount = decorated.filter(item => item.overallStatus === 'PassedThisRound').length
+  const skippedCount = decorated.filter(item => item.overallStatus === 'Skipped').length
 
   const lines = [
     '# 不变量深度模糊测试报告',
     '',
-    '> 本报告由 invariant-fuzz-campaign workflow 自动生成，用于人工复核；"本轮未发现反例"不是数学证明，只有 Falsified 才是确定性结论。',
+    '> 本报告由 invariant-fuzz-campaign workflow 自动生成，用于人工复核；综合状态与计数由代码根据引擎回传的原始证据推导，不是模型自报；"本轮未发现反例"不是数学证明，只有 Falsified 才是确定性结论。',
     '',
     '## 运行参数',
     '| 参数 | 值 |',
@@ -64,37 +256,44 @@ function listValue(values) {
     `| 每轮时间预算（分钟） | ${markdownCell(runParams.minutesPerRound)} |`,
     '',
     '## 概览',
-    `- 总览：${markdownCell(global.overview)}`,
-    `- Falsified 数：${markdownCell(global.falsifiedCount)}`,
-    `- Skipped 数：${markdownCell(global.skippedCount)}`,
+    `- 总览：${markdownCell(summary.overview)}`,
+    `- 总不变量数：${decorated.length}`,
+    `- Falsified 数：${falsifiedCount}`,
+    `- PassedThisRound 数：${passedCount}`,
+    `- Skipped 数：${skippedCount}`,
+    '',
+    '## 人工复核事项',
+    ...(manualReviewItems.length ? manualReviewItems.map(item => `- ${markdownCell(item)}`) : ['无']),
     '',
     '## 阻断项（Falsified）',
-    ...listValue(global.blockingItems).map(item => `- ${markdownCell(item)}`),
+    ...listValue(summary.blockingItems).map(item => `- ${markdownCell(item)}`),
+    '',
+    '## 未验证项（Skipped）',
+    ...listValue(summary.skippedItems).map(item => `- ${markdownCell(item)}`),
     '',
     '## 逐不变量结果',
-    '| ID | 合约 | 描述 | 综合状态 | 回归测试 | 备注 |',
+    '| ID | 合约 | 描述 | 综合状态（代码推导） | 回归测试 | 备注 |',
     '|---|---|---|---|---|---|',
-    ...(invariants.length
-      ? invariants.map(item => {
-        const inv = item.invariant || {}
-        const report = item.report || {}
-        return `| ${markdownCell(inv.id)} | ${markdownCell(inv.contract)} | ${markdownCell(inv.description)} | ${markdownCell(report.overallStatus)} | ${markdownCell(report.regressionTestPath)} | ${markdownCell(report.notes)} |`
+    ...(decorated.length
+      ? decorated.map(item => {
+        const inv = item.invariant
+        return `| ${markdownCell(inv.id)} | ${markdownCell(inv.contract)} | ${markdownCell(inv.description)} | ${markdownCell(item.overallStatus)} | ${markdownCell(item.report.regressionTestPath)} | ${markdownCell(item.report.notes)} |`
       })
       : ['| 无 | 无 | 无 | 无 | 无 | 无 |']),
   ]
 
-  if (invariants.length) {
-    invariants.forEach(item => {
-      const inv = item.invariant || {}
-      const engineResults = Array.isArray(item.engineResults) ? item.engineResults : []
-      lines.push('', `### ${markdownCell(inv.id)} 引擎明细`, '| 引擎 | 可用 | 状态 | 轮数 | 调用次数 | 反例 | corpus目录 |', '|---|---|---|---|---|---|---|')
+  if (decorated.length) {
+    decorated.forEach(item => {
+      const inv = item.invariant
+      const engineResults = item.engineResults
+      lines.push('', `### ${markdownCell(inv.id)} 引擎明细`, '| 引擎 | 可用 | 判定 | 终止原因 | 轮数 | 调用次数 | 反例 | 证据摘录 | corpus目录 |', '|---|---|---|---|---|---|---|---|---|')
       lines.push(...(engineResults.length
-        ? engineResults.map(er => `| ${markdownCell(er.engine)} | ${markdownCell(er.available)} | ${markdownCell(er.status)} | ${markdownCell(er.roundsRun)} | ${markdownCell(er.totalCallsRun)} | ${markdownCell(er.counterexample)} | ${markdownCell(er.corpusPath)} |`)
-        : ['| 无 | 无 | 无 | 无 | 无 | 无 | 无 |']))
+        ? engineResults.map(er => `| ${markdownCell(er.engine)} | ${booleanCell(er.installed)} | ${markdownCell(er.status)} | ${markdownCell(er.termination)} | ${markdownCell(er.roundsRun)} | ${markdownCell(er.totalCallsRun)} | ${markdownCell(er.counterexample)} | ${markdownCell(truncateEvidence(er.rawExcerpt))} | ${markdownCell(er.corpusPath)} |`)
+        : ['| 无 | 无 | 无 | 无 | 无 | 无 | 无 | 无 | 无 |']))
     })
   }
 
-  lines.push('', '## 免责声明', '', '本报告仅汇总本轮模糊测试的观测结果与反例证据；"Passed"/"PassedThisRound"代表本轮未发现反例，不等于数学证明，长跑覆盖率有限；"Skipped"代表未验证，不代表安全。AI 不代替人工签字放行。')
+  lines.push('', '## 免责声明', '', '本报告仅汇总本轮模糊测试的观测结果与反例证据；综合状态与计数由代码根据引擎回传的原始证据推导，但原始证据本身由执行 agent 采集，仍可能受环境或工具输出解析影响；"Passed"/"PassedThisRound"代表本轮未发现反例，不等于数学证明，长跑覆盖率有限；"Inconclusive"代表本轮结果不可用；"Skipped"代表未验证，不代表安全。AI 不代替人工签字放行。')
   return lines.join('\n')
 }
 
@@ -139,6 +338,10 @@ ${ARCHIVE_CONTENT_FENCE}`
 
 const DEFAULT_ENGINES = ['echidna', 'medusa']
 
+// 引擎配置文件的唯一根目录：按不变量 ID 分目录，与 .audit/fuzz-corpus/<ID>/ 对称。
+// 必须固定在这里，避免 agent 把 echidna.yaml / medusa.json 散落到仓库根目录。
+const FUZZ_CONFIG_DIR = '.audit/fuzz-config'
+
 // ---------------------------------------------------------------------------
 // JSON Schema
 // ---------------------------------------------------------------------------
@@ -170,46 +373,60 @@ const HARNESS_SCHEMA = {
     harnessPath: { type: 'string' },
     engineConfigNote: { type: 'string', description: 'echidna.yaml / medusa 配置要点，或复用了哪个已有配置' },
     corpusDir: { type: 'string' },
+    configPaths: {
+      type: 'object',
+      properties: {
+        echidna: { type: 'string', description: `Echidna 配置文件路径，应为 ${FUZZ_CONFIG_DIR}/<INV-ID>/echidna.yaml` },
+        medusa: { type: 'string', description: `Medusa 配置文件路径，应为 ${FUZZ_CONFIG_DIR}/<INV-ID>/medusa.json` },
+      },
+    },
     ready: { type: 'boolean' },
     blockedReason: { type: 'string', description: 'ready=false 时必填：为什么搭不出安全的装置（如部署依赖不明确），需要人工补充 fixture' },
   },
   required: ['invariantId', 'ready'],
 }
 
-const ENGINE_RESULT_SCHEMA = {
+// 引擎 agent 只回传"执行证据"，不自报 Passed/Falsified——状态由代码用 deriveEngineStatus 推导。
+const ENGINE_EVIDENCE_SCHEMA = {
   type: 'object',
   properties: {
     invariantId: { type: 'string' },
     engine: { type: 'string', description: 'echidna | medusa' },
-    available: { type: 'boolean' },
-    status: { type: 'string', description: 'Passed（本轮未发现反例）/ Falsified（发现反例）/ ToolUnavailable / HarnessNotReady' },
+    installed: { type: 'boolean', description: '引擎是否已安装且可执行' },
+    installNote: { type: 'string', description: '安装尝试或不可用原因' },
     roundsRun: { type: 'number' },
     totalCallsRun: { type: 'number', description: '尽力从工具输出统计的总调用序列数，仅供参考' },
-    counterexample: { type: 'string', description: 'Falsified 时必填：完整可复现的调用序列，禁止编造' },
+    termination: {
+      type: 'string',
+      enum: ['counterexample', 'test_limit_reached', 'compile_error', 'config_error', 'crashed', 'timeout', 'not_installed', 'unknown'],
+      description: '本轮实际终止原因；只报告事实，不要判定通过/失败',
+    },
+    rawExcerpt: { type: 'string', description: '决定性输出原文片段，必须原样复制，不得改写、概括或编造' },
+    counterexample: { type: 'string', description: 'termination=counterexample 时必填：完整可复现的调用序列（方法名+参数+顺序）' },
     corpusPath: { type: 'string' },
   },
-  required: ['invariantId', 'engine', 'status'],
+  required: ['invariantId', 'engine', 'installed', 'termination'],
 }
 
-const INVARIANT_REPORT_SCHEMA = {
+// 归档 agent 只回传"写了什么"的证据，overallStatus 由代码注入，agent 不得重新判定。
+const ARCHIVE_EVIDENCE_SCHEMA = {
   type: 'object',
   properties: {
     invariantId: { type: 'string' },
-    overallStatus: { type: 'string', description: 'Falsified（至少一个引擎找到反例，阻断） / PassedThisRound（跑过但只是本轮未发现反例，不是数学证明） / Skipped（装置未就绪或工具不可用）' },
-    regressionTestPath: { type: 'string' },
+    regressionTestPath: { type: 'string', description: 'Falsified 时必填：可独立重跑的回归测试路径' },
+    regressionTestEvidence: { type: 'string', description: '运行 test -f <路径> && echo EXISTS || echo MISSING 的原始输出' },
+    invariantsMdLineAfter: { type: 'string', description: '更新后的那一行原文（只改该不变量对应行）' },
     invariantsMdUpdated: { type: 'boolean' },
     notes: { type: 'string' },
   },
-  required: ['invariantId', 'overallStatus'],
+  required: ['invariantId', 'invariantsMdUpdated', 'notes'],
 }
 
-const GLOBAL_SCHEMA = {
+// 汇总 agent 只写文字概述；计数、阻断项、未验证项由 buildCampaignSummary 纯代码生成。
+const OVERVIEW_SCHEMA = {
   type: 'object',
   properties: {
     overview: { type: 'string' },
-    falsifiedCount: { type: 'number' },
-    skippedCount: { type: 'number' },
-    blockingItems: { type: 'array', items: { type: 'string' } },
   },
   required: ['overview'],
 }
@@ -233,51 +450,63 @@ function harnessPrompt(inv) {
    - 部署真实目标合约 ${inv.contract}（及其必要依赖，可复用 contracts/mocks/ 下的 Mock 代币等辅助部署，但被测的核心合约本身必须是真实源码）；
    - 写一个 echidna_<属性名>() public view returns (bool) 函数，返回值为 ${inv.description} 这条性质是否仍然成立（Echidna 和 Medusa 都支持这种 property 命名约定）；
    - 护栏（不可协商）：装置**禁止 override/重写**目标合约任何方法，只能通过其真实 public/external 接口交互——否则 fuzz 的是你自己写的代码，不是真实合约；
-3. 准备/复用配置文件（echidna.yaml 或 medusa 配置），corpusDir 指到 .audit/fuzz-corpus/${inv.id}/（目录不存在就创建）；
+3. 准备/复用配置文件，统一放在 ${FUZZ_CONFIG_DIR}/${inv.id}/ 下，不要写到仓库根目录或其他位置：
+   - Echidna：${FUZZ_CONFIG_DIR}/${inv.id}/echidna.yaml
+   - Medusa：${FUZZ_CONFIG_DIR}/${inv.id}/medusa.json
+   - 目录不存在就创建；只在这两个固定路径查找可复用的配置，不要读取仓库根目录的旧配置文件
+   - corpusDir 指到 .audit/fuzz-corpus/${inv.id}/（目录不存在就创建）
 4. 如果部署依赖（比如需要先完成一套复杂的初始化序列，且没有现成脚本可参考）导致你无法在不臆造业务假设的前提下安全搭出装置，ready=false 并在 blockedReason 里写清楚卡在哪一步，交给人工补 fixture，不要硬编造一个可能歪曲语义的部署方式。
 
 严格按 schema 返回 JSON。`
 }
 
 function enginePrompt(engine, inv, harness, rounds, minutesPerRound) {
+  const configDir = `${FUZZ_CONFIG_DIR}/${inv.id}`
   const cmdHint = engine === 'echidna'
-    ? `echidna ${harness.harnessPath} --contract <Harness合约名> --config <echidna.yaml> --corpus-dir ${harness.corpusDir || ('.audit/fuzz-corpus/' + inv.id)}`
-    : `medusa fuzz --config <medusa.json 指向 ${harness.harnessPath}>`
+    ? `echidna ${harness.harnessPath} --contract <Harness合约名> --config ${configDir}/echidna.yaml --corpus-dir ${harness.corpusDir || ('.audit/fuzz-corpus/' + inv.id)}`
+    : `medusa fuzz --config ${configDir}/medusa.json`
   return `用 ${engine} 对 ${inv.id} 的装置 ${harness.harnessPath} 跑深度模糊测试。
 
-1. 先确认 ${engine} 是否已安装（${engine === 'echidna' ? 'echidna --version，未装尝试用 cyfrinup 或官方二进制安装' : 'medusa --version，未装尝试 go install github.com/crytic/medusa@latest（需要 Go 工具链）'}）；如果确实装不上（网络/环境限制），如实返回 available=false, status=ToolUnavailable 并说明原因，绝不允许伪造 fuzz 结果；
+【职责边界】你只负责执行并采集证据，**不要自行判定通过/失败**——最终状态由 workflow 代码根据你回传的证据推导。你必须原样回传工具的原始输出片段，不得改写、概括或编造；没有跑出来的结果不要补写。
+
+1. 先确认 ${engine} 是否已安装（${engine === 'echidna' ? 'echidna --version，未装尝试用 cyfrinup 或官方二进制安装' : 'medusa --version，未装尝试 go install github.com/crytic/medusa@latest（需要 Go 工具链）'}）；如果确实装不上（网络/环境限制），返回 installed=false, termination="not_installed"，并在 installNote 里说明原因，绝不允许伪造 fuzz 结果；
 2. 若可用，跑最多 ${rounds} 轮，每轮时间预算约 ${minutesPerRound} 分钟（单条 Bash 命令超时上限10分钟，请用工具自带的 --test-limit / timeout 参数控制单轮时长，不要让一次调用超时被杀掉）；
 3. 每轮之间复用同一个 corpus 目录（--corpus-dir），让覆盖率跨轮累积，而不是每轮从零开始；
 4. 参考命令：${cmdHint}
-5. 一旦某一轮发现性质被打破（反例），**立刻停止**，不要再跑剩余轮次——把完整可复现的调用序列（合约方法名+参数+调用顺序）写进 counterexample，禁止编造或简化到无法复现的程度；
-6. 跑满 ${rounds} 轮仍未发现反例 → status=Passed，如实填 roundsRun 和尽力统计的 totalCallsRun（这只代表"本轮未发现"，不是数学证明，长跑覆盖率有限）。
+5. 一旦某一轮发现性质被打破（反例），**立刻停止**，不要再跑剩余轮次；
+6. 回传本轮证据（这是代码判定状态的唯一依据）：
+   - termination：只能填 counterexample / test_limit_reached / compile_error / config_error / crashed / timeout / not_installed / unknown 之一，如实对应实际终止原因；
+   - rawExcerpt：决定性输出原文（原样复制，至少包含引擎打印的该属性结果行或错误行），不要自己总结；
+   - counterexample：termination=counterexample 时必填，完整可复现的调用序列（合约方法名+参数+调用顺序），禁止简化到无法复现；
+   - roundsRun / totalCallsRun / corpusPath：尽力如实统计；
+7. 某一轮超时或崩溃时，不要把它包装成 test_limit_reached；没有有效结果就如实回传对应的终止原因。
 
 严格按 schema 返回 JSON。`
 }
 
-function archivePrompt(inv, fuzzOut) {
-  return `汇总不变量 ${inv.id} 本轮 fuzz 结果，归档并更新 .audit/invariants.md：
-${JSON.stringify(fuzzOut.engineResults)}
+function archivePrompt(inv, overallStatus, engineResults) {
+  return `不变量 ${inv.id} 本轮由代码推导的综合状态为 **${overallStatus}**（以代码值为准，你不得重新判定，也不要改写这个状态）。
+引擎证据：
+${JSON.stringify(engineResults)}
 
-任务：
-1. 判定 overallStatus：任一引擎 status=Falsified → Falsified（阻断级）；至少一个引擎 Passed 且没有 Falsified → PassedThisRound；全部 ToolUnavailable/HarnessNotReady → Skipped；
-2. 若 Falsified：把反例调用序列转成一个可独立重跑的 Hardhat 回归测试（test/regression/ 或 .audit/regression/ 下，文件名建议 POC-INV-<id>-<关键词>.js），复现出同样的失败，路径填入 regressionTestPath；
-3. 更新 .audit/invariants.md 中 ${inv.id} 那一行的"状态"列（只改这一行，不要动其他行）：
-   - Falsified → 写 "FAILED - 见 <regressionTestPath>"；
-   - PassedThisRound → 写 "Fuzz通过本轮（<engine> ${'{'}roundsRun{'}'} 轮/${'{'}totalCallsRun{'}'} 次调用，非数学证明）"，把 invariantsMdUpdated 设为 true；
-   - Skipped → 保留原状态不动，invariantsMdUpdated=false，在 notes 里写清楚原因（工具不可用/装置未就绪），供人工后续补齐；
-4. notes 里如实总结这一条的关键信息，供 L4 人工复核时快速定位。
+任务（只处理 ${inv.id} 这一行，不要动其他行，不要编造）。下面三个分支只有与上面 overallStatus 对应的那一条适用，其它分支不要执行：
+1. overallStatus=Falsified：
+   - 把反例调用序列转成一个可独立重跑的 Hardhat 回归测试（test/regression/ 或 .audit/regression/ 下，文件名建议 POC-INV-<id>-<关键词>.js），复现出同样的失败，路径填入 regressionTestPath；
+   - 执行 \`test -f <regressionTestPath> && echo EXISTS || echo MISSING\`，把命令的原始输出填入 regressionTestEvidence（不要只写"已生成"）；
+   - 把 .audit/invariants.md 中 ${inv.id} 那一行的"状态"列改成 "FAILED - 见 <regressionTestPath>"，把更新后的整行原文填入 invariantsMdLineAfter，invariantsMdUpdated=true。
+2. overallStatus=PassedThisRound：
+   - 把 ${inv.id} 那一行的"状态"列改成 "Fuzz通过本轮（<engine> <roundsRun> 轮/<totalCallsRun> 次调用，非数学证明）"，把更新后的整行原文填入 invariantsMdLineAfter，invariantsMdUpdated=true。
+3. overallStatus=Skipped：不要修改 invariants.md；invariantsMdUpdated=false，在 notes 里写清楚未验证原因（工具不可用/装置未就绪）。
+4. notes 里如实总结这一条的关键信息，供人工复核时快速定位。
+
 严格按 schema 返回 JSON。`
 }
 
-function globalPrompt(results) {
-  return `汇总本轮不变量 fuzz campaign 的全部结果：
-${JSON.stringify(results.map(r => ({ id: r.invariant.id, overallStatus: r.report && r.report.overallStatus, notes: r.report && r.report.notes })))}
+function globalPrompt(summary) {
+  return `以下是 workflow 代码已经算好的本轮不变量 fuzz campaign 汇总（计数、阻断项、未验证项均以代码为准，不要重新计算或改写）：
+${JSON.stringify(summary)}
 
-任务：
-1. overview：几句话概述本轮整体情况（几条 Falsified、几条本轮通过、几条因工具/装置问题被 Skipped）；
-2. falsifiedCount / skippedCount：对应计数；
-3. blockingItems：列出所有 Falsified 的不变量（对应哪个合约、回归测试路径），这些属于阻断级问题，必须修复后重新跑本 workflow 验证；Skipped 的也要在这里提示"未验证，不代表安全"，避免被误解为已通过。
+任务：只写一段简明的 overview，说明本轮总体情况（几条 Falsified、几条 PassedThisRound、几条 Skipped），并明确 Skipped 代表未验证、不代表安全。不要输出计数之外的新结论，不要声称"已证明安全"。
 严格按 schema 返回 JSON。`
 }
 
@@ -286,30 +515,75 @@ ${JSON.stringify(results.map(r => ({ id: r.invariant.id, overallStatus: r.report
 // ---------------------------------------------------------------------------
 async function fuzzStage(harnessOut, inv, engines, rounds, minutesPerRound) {
   if (!harnessOut || !harnessOut.ready) {
-    log(`⚠️ ${inv.id}：装置未就绪（${(harnessOut && harnessOut.blockedReason) || '未知原因'}），跳过本轮 fuzz`)
-    return { invariant: inv, harness: harnessOut, engineResults: [] }
+    const reason = (harnessOut && harnessOut.blockedReason) || '未知原因'
+    log(`⚠️ ${inv.id}：装置未就绪（${reason}），跳过本轮 fuzz`)
+    return {
+      invariant: inv,
+      harness: harnessOut,
+      engineResults: [],
+      overallStatus: 'Skipped',
+      skipReason: `装置未就绪：${reason}`,
+    }
   }
-  const engineResults = await parallel(
+  const evidenceList = await parallel(
     engines.map(engine => () =>
       agent(enginePrompt(engine, inv, harnessOut, rounds, minutesPerRound), {
         phase: 'Fuzz长跑',
-        schema: ENGINE_RESULT_SCHEMA,
+        schema: ENGINE_EVIDENCE_SCHEMA,
         label: `Fuzz-${engine}:${inv.id}`,
         effort: 'high',
       })
     )
   )
-  return { invariant: inv, harness: harnessOut, engineResults: engineResults.filter(Boolean) }
+  // agent 只交证据，状态在这里由纯函数推导：agent 的措辞不能直接变成结论；
+  // 某个引擎 agent 无输出时也会保留一条 Inconclusive 记录，不会静默消失。
+  const engineResults = buildEngineResults(engines, evidenceList)
+  const overallStatus = deriveOverallStatus(engineResults)
+  return { invariant: inv, harness: harnessOut, engineResults, overallStatus }
 }
 
 async function archiveStage(fuzzOut, inv) {
   if (!fuzzOut) return null
-  const report = await agent(archivePrompt(inv, fuzzOut), {
+  const overallStatus = deriveOverallStatus(fuzzOut.engineResults)
+  // Skipped 不需要写任何文件（回归测试/invariants.md 都不动），直接用代码生成结果，少调一次模型。
+  if (overallStatus === 'Skipped') {
+    const reasons = []
+    if (fuzzOut.skipReason) reasons.push(fuzzOut.skipReason)
+    ;(fuzzOut.engineResults || []).forEach(engineResult => {
+      reasons.push(`${engineResult.engine || '未知引擎'}：${engineResult.statusReason || engineResult.installNote || '不可用'}`)
+    })
+    return {
+      invariant: inv,
+      engineResults: fuzzOut.engineResults || [],
+      report: {
+        invariantId: inv.id,
+        overallStatus: 'Skipped',
+        regressionTestPath: '',
+        invariantsMdUpdated: false,
+        notes: reasons.length ? `未验证：${reasons.join('；')}` : '未验证：没有可用的引擎结果',
+        manualReviewItems: [],
+      },
+    }
+  }
+  const archived = await agent(archivePrompt(inv, overallStatus, fuzzOut.engineResults), {
     phase: '结果归档',
-    schema: INVARIANT_REPORT_SCHEMA,
+    schema: ARCHIVE_EVIDENCE_SCHEMA,
     label: `归档:${inv.id}`,
   })
-  return { invariant: inv, engineResults: fuzzOut.engineResults, report }
+  // 归档 agent 的写文件动作也要有证据：回归测试存在性、invariants.md 更新行由代码核对。
+  const manualReviewItems = validateArchiveEvidence(overallStatus, archived)
+  return {
+    invariant: inv,
+    engineResults: fuzzOut.engineResults,
+    report: {
+      invariantId: inv.id,
+      overallStatus,
+      regressionTestPath: (archived && archived.regressionTestPath) || '',
+      invariantsMdUpdated: Boolean(archived && archived.invariantsMdUpdated),
+      notes: (archived && archived.notes) || (archived ? '' : '归档 agent 无输出'),
+      manualReviewItems,
+    },
+  }
 }
 
 // ===========================================================================
@@ -353,11 +627,20 @@ const results = await pipeline(
 )
 
 const valid = results.filter(Boolean)
+// 按索引找出失败条目，不能只报一个数字——否则人工不知道是哪几条没跑成。
+const droppedInvariants = invariants.filter((inv, index) => !results[index])
 const dropped = invariants.length - valid.length
-if (dropped > 0) log(`⚠️ ${dropped}/${invariants.length} 条不变量在流水线某阶段失败，已跳过，未计入最终报告`)
+if (dropped > 0) {
+  log(`⚠️ ${dropped}/${invariants.length} 条不变量在流水线某阶段失败，已跳过，未计入最终报告：${droppedInvariants.map(inv => inv.id).join('、')}`)
+}
+const droppedReviewItems = droppedInvariants.map(inv => `${inv.id}：流水线中间阶段失败（agent 无输出），本轮没有结果，需重跑或人工核查`)
 
-const globalReport = await agent(globalPrompt(valid), { phase: '结果归档', schema: GLOBAL_SCHEMA, label: '总报告' })
-log(`fuzz campaign 完成：${valid.length}/${invariants.length} 条走完全流程，Falsified ${globalReport.falsifiedCount || 0} 条`)
+// 计数、阻断项、未验证项、人工复核事项全部由纯代码从引擎证据生成；
+// 汇总 agent 只负责写一段 overview 文字，不再参与任何数字或状态判定。
+const summary = buildCampaignSummary(valid, droppedReviewItems)
+const overviewOut = await agent(globalPrompt(summary), { phase: '结果归档', schema: OVERVIEW_SCHEMA, label: '总报告' })
+summary.overview = (overviewOut && overviewOut.overview) || '未提供（汇总 agent 无输出）'
+log(`fuzz campaign 完成：${valid.length}/${invariants.length} 条走完全流程，Falsified ${summary.falsifiedCount} 条，Skipped ${summary.skippedCount} 条`)
 
 // 报告生成 + 归档整块做异常隔离：这段代码位于"最后一次有价值的计算完成"和 return 之间，
 // 一旦抛异常就会把本轮长跑 fuzz 的成果全部吞掉。因此任何异常都只降级为 archive.status = 'Failed'，绝不向上抛。
@@ -365,7 +648,8 @@ let archive = { status: 'Failed', path: ARCHIVE_PATH, error: '归档未执行' }
 try {
   const summaryMarkdown = buildInvariantFuzzMarkdown({
     runParams: { engines: engines.length ? engines : DEFAULT_ENGINES, rounds, minutesPerRound },
-    global: globalReport,
+    summary,
+    manualReviewItems: summary.manualReviewItems,
     invariants: valid,
   })
   const archived = await agent(reportArchivePrompt(summaryMarkdown), {
@@ -399,6 +683,6 @@ if (!archive || archive.status !== 'Written') {
 
 return {
   invariants: valid,
-  global: globalReport,
+  global: summary,
   archive,
 }

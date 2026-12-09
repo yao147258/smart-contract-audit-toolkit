@@ -200,4 +200,4 @@ AI 列的清单**只是初稿**，懂业务的工程师亲自过一遍，重点�
 
 - 📚 五个工作流全景说明：[../workflow-details.md](../workflow-details.md)
 - 📐 上一步：审计范围与信任假设文档 → [generate-scope-template-workflow.md](./generate-scope-template-workflow.md)
-- 🔍 下一步：不变量模糊测试 → README.md 的 `invariant-fuzz-campaign` 部分
+- 🔍 下一步：不变量模糊测试 → [invariant-fuzz-campaign-workflow.md](./invariant-fuzz-campaign-workflow.md)

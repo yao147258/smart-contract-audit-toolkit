@@ -350,8 +350,8 @@ Agent 写入 .audit/invariants.md
   并行：Echidna 长跑 + Medusa 长跑           │
         │                                   │
         ▼                                   │
-  结果归档：判定 Falsified / PassedThisRound │
-  / Skipped，更新 invariants.md ◄───────────┘
+  结果归档：代码按证据判定三态         │
+  Falsified/PassedThisRound/Skipped ◄──┘
 
 ======================================================================
 （所有不变量都跑完上面流程后）
@@ -405,9 +405,9 @@ Agent 写入 .audit/invariants.md
 | 步骤 | 操作 | 工具 | 说明 | 为什么需要 |
 |------|------|------|------|------|
 | 3.1 | 启动 Echidna 长跑（如启用） | **Echidna** | 拿装置跑 Echidna：<br/>- **喂给它**：装置代码 + 不变量函数<br/>- **它干什么**：随机拼交易序列，调合约的函数，边跑边检查不变量<br/>- **给多少时间**：由 `minutesPerRound` 定（默认 5 分钟）<br/>- **跑几轮**：由 `roundsPerEngine` 定（默认 3 轮）<br/>- **特点**：<br/>  - 用覆盖率来引导怎么随机（coverage-guided fuzzing）<br/>  - corpus（探索过的输入）跨轮留着接着用<br/>  - 一旦发现某条序列打破了不变量，立刻停下来记反例 | 覆盖率引导的长时间随机测试，是抓"好几笔交易连起来才暴露的状态错乱"（组合型漏洞）最管用的办法——这类漏洞不是单次调用能测出来的，人工审计或者静态扫描很难系统性地把它们都挖出来 |
-| 3.2 | Echidna 结果收集 | **Echidna** | 每轮每条不变量都记一下：<br/>- 状态：`Passed`、`Falsified`、`Timeout`<br/>- 测试调用了多少次<br/>- 如果是 Falsified，把反例交易序列记下来<br/>- 如果是 Timeout，说明这轮时间不够没跑完 | 得把工具跑出来的状态和反例都结构化记下来，后面归档那一步才能判断 overallStatus、生成回归测试 |
+| 3.2 | Echidna 证据采集 | **Echidna** + 纯代码 | agent 只回传原始证据：<br/>- `installed` / `termination`（`counterexample` / `test_limit_reached` / `compile_error` / `config_error` / `crashed` / `timeout` / `not_installed` / `unknown`）<br/>- `rawExcerpt` 原样输出片段<br/>- Falsified 时的完整反例序列<br/>- 调用次数<br/>之后由代码 `deriveEngineStatus` 推导 `Passed` / `Falsified` / `ToolUnavailable` / `Inconclusive` | 状态不能由执行者自己说了算：agent 只交事实，代码按固定规则判，证据对不上就降级 `Inconclusive`，避免"模型说通过了"直接变成结论 |
 | 3.3 | 启动 Medusa 长跑（如启用） | **Medusa** | 拿装置跑 Medusa：<br/>- 跟 Echidna 类似，但实现不一样<br/>- 有可能挖到 Echidna 没挖到的反例<br/>- 时间预算和轮数都一样 | 双引擎交叉验证：实现不一样，探路的策略也不一样，Medusa 有机会挖到 Echidna 没覆盖到的反例，提高发现漏洞的概率 |
-| 3.4 | Medusa 结果收集 | **Medusa** | 记录格式跟 Echidna 一样 | 跟 3.2 一样，给归档阶段提供结构化的输入 |
+| 3.4 | Medusa 证据采集 | **Medusa** + 纯代码 | 记录格式跟 Echidna 一样，同样只回传证据、由代码判状态；某个引擎 agent 无输出时会保留一条 `Inconclusive` 记录，不会静默消失 | 跟 3.2 一样，给归档阶段提供可核对的证据，而不是模型自报的结论 |
 | 3.5 | 反例永久保存 | 无 | 把所有 Falsified 的反例交易序列存进 `.audit/regression/`：<br/>```<br/>.audit/regression/<br/>├── INV-01_falsified_round1.tx<br/>├── INV-02_falsified_round2.tx<br/>└── ...<br/>``` | 规矩一旦被打破，就得把能复现的调用序列固化成回归测试，不然以后改代码的时候，这个漏洞被不小心又引入了都没人知道 |
 | 3.6 | Corpus 更新 | **Echidna** / **Medusa** | 把最新的 corpus（探索过的输入集合）留着，供下次运行接着用 | 覆盖率是一轮一轮攒起来的；把探索过的输入语料留着，下一轮/下次运行接着用，能让"跑得越久覆盖率越高"，不用每次都从零开始白费算力 |
 
@@ -422,10 +422,10 @@ Agent 写入 .audit/invariants.md
 
 | 步骤 | 操作 | 工具 | 说明 | 为什么需要 |
 |------|------|------|------|------|
-| 4.1 | 结果汇总与分类 | 无 | 把所有 fuzz 结果收集起来：<br/>- 按不变量分组<br/>- 按引擎分组<br/>- 按轮次分组 | 一条 fuzz 结果只对应一个不变量+一个引擎+一轮，得先结构化汇总起来，报告里才能给出"这条不变量到底有没有被证伪"这种整体结论 |
-| 4.2 | 阻断项识别 | 无 | 把所有 Falsified 的结果挑出来，这些就是**阻断项**：<br/>- 只要出现 Falsified 就说明挖到了组合型漏洞<br/>- 必须进一步分析和修复 | Falsified 意味着真的挖到了违反系统规矩的调用序列，这是优先级最高的问题；得让这种结果在报告里显眼地摆出来，别被一堆 Passed 结果淹没了让人看漏 |
-| 4.3 | 生成 Fuzz 报告 | 无 | 生成 `.audit/reports/invariant-fuzz-latest.md`，里面有：<br/>- **概览** - 跑的参数（引擎、轮数、时间预算）<br/>- **统计** - 一共多少不变量、通过/失败各多少<br/>- **阻断项** - 所有 Falsified 的不变量和反例<br/>- **逐条明细** - 每条不变量按引擎分别展开 | 长跑结果只躺在日志里没什么用，得整理成人能看懂的报告，让人工复核的时候能一眼看出"这轮哪些不变量过了、哪些被跳过（不代表安全）、哪些是真被打破了" |
-| 4.4 | 报告写入磁盘 | 无 | 覆盖写入 `.audit/reports/invariant-fuzz-latest.md` | 固定路径覆盖写入，保证每次都在同一个地方能找到最新结果，不用每次都去翻带时间戳的文件名 |
+| 4.1 | 结果汇总与分类 | 无（纯代码） | `deriveOverallStatus` 从引擎状态推导综合状态，`buildCampaignSummary` 生成计数、阻断项、未验证项、人工复核事项；agent 只写一段 overview 文字 | 计数和分类是确定性计算，交给代码才能保证报告数字与证据列一致，不受模型措辞影响 |
+| 4.2 | 阻断项识别 | 无（纯代码） | 把所有 `Falsified` 的结果挑出来作为**阻断项**；`Inconclusive` 引擎、缺失写入证据、流水线中间失败的条目全部进「人工复核事项」 | Falsified 是优先级最高的问题；`Inconclusive` 不是通过，必须让人工看到这条证据链不完整 |
+| 4.3 | 生成 Fuzz 报告 | 无（纯代码模板） | 生成 `.audit/reports/invariant-fuzz-latest.md`：概览、人工复核事项、阻断项、未验证项、逐不变量结果、逐引擎明细（判定/终止原因/原始证据摘录） | 长跑结果只躺在日志里没什么用；报告里的计数由代码从证据重算，人能一眼看出哪些过了、哪些未验证、哪些是真被打破了 |
+| 4.4 | 归档写入与核对 | **Claude LLM** + 纯代码 | agent 覆盖写入报告；代码核对路径必须等于固定路径、写入长度偏差不超过 `max(64, 2%)`。Falsified 的回归测试与 `invariants.md` 更新另有 `EXISTS`/`FAILED`/`Fuzz通过本轮` 证据核对 | 固定路径 + 长度核对防"写错位置/被概括截断"；逐条归档证据核对防"声称做完、实际没做" |
 
 ---
 

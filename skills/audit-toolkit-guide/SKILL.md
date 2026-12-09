@@ -94,7 +94,7 @@ generate-scope-template →（人工逐条签字 .audit/scope.md）→ generate-
 | `generate-scope-template` | 无 | — | N/A（纯 LLM 分析） |
 | `generate-invariants-template` | 无 | — | N/A（纯 LLM 分析） |
 | `smart-contract-audit-pipeline` | slither 或 aderyn（至少一个） | — | 如实记一条 `severity=Info` 说明工具不可用及原因，L1 阶段降级处理 |
-| `invariant-fuzz-campaign` | echidna 或 medusa（至少一个） | — | 返回 `available=false, status=ToolUnavailable` 并说明原因，不伪造 fuzz 结果 |
+| `invariant-fuzz-campaign` | echidna 或 medusa（至少一个） | — | 引擎 agent 回传 `installed=false, termination=not_installed` 并说明原因，由代码判定 `ToolUnavailable`，不伪造 fuzz 结果 |
 | `formal-verification-halmos` | halmos | — | 返回 `result=ToolUnavailable`，不伪造证明结果 |
 
 ### 最小化场景（不需要手动安装工具）

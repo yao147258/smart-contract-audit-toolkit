@@ -34,6 +34,8 @@
 - 关键输出 schema 补 enum 约束：裁判 `status`（Confirmed/NeedsPoC）、`severity`（Critical/High/Medium/Low）、PoC `status`（Confirmed/Suspected）、L1 `severity`；`l1Prompt` 修复残留的 `l1-<日期占位>` 文案为固定 `l1-latest.json`；`pocPrompt` 移除未使用的 `l1` 参数。
 - 整条流水线失败的合约记录进 `droppedTargets` 清单：传给全局汇总（agent 在 overview/blockingItems 点名）与总报告（人工复核事项点名），并出现在顶层返回值里——不再只打一条日志就无声消失。
 - 新增 `test/constants-sync.test.js`：把 `SCOPE_PATH` / `CONFIRMED_MARK` 在 `generate-scope-template.js` 与 `smart-contract-audit-pipeline.js` 两处必须一致（两脚本不能互相 import，过去只靠注释约定）的约束变成硬性断言。
+- **`invariant-fuzz-campaign` 的引擎配置文件统一归档到 `.audit/fuzz-config/<INV-ID>/`**：Echidna/Medusa 配置固定写入 `echidna.yaml`、`medusa.json`，不再散落到仓库根目录；装置生成阶段只在该固定路径查找复用，不读取根目录旧配置。`HARNESS_SCHEMA` 新增 `configPaths` 记录实际路径。旧文件不自动迁移或删除，需按 `docs/workflows/invariant-fuzz-campaign-workflow.md` 手动移动。
+- **`invariant-fuzz-campaign` 改为「证据下移」：引擎/归档 agent 不再自报状态与计数**。引擎 agent 只回传 `installed` / `termination` / `rawExcerpt` / `counterexample` 等原始证据，归档 agent 只回传写入证据（回归测试 `test -f` 的 `EXISTS/MISSING`、`invariants.md` 更新行原文）。新增纯函数 `deriveEngineStatus`（`Passed`/`Falsified`/`ToolUnavailable`/`Inconclusive`）、`deriveOverallStatus`（`Falsified`/`PassedThisRound`/`Skipped`）、`buildEngineResults`、`buildCampaignSummary`、`validateArchiveEvidence`：综合状态、计数、阻断项、未验证项、人工复核事项全部由代码从证据重算，汇总 agent 只写 overview 文字；报告再次从证据推导计数，不采信传入数字。报告新增「人工复核事项」「未验证项」和逐引擎「判定/终止原因/证据摘录」列；引擎 agent 无输出时保留 `Inconclusive` 记录而非静默消失；Falsified 回归测试缺 `EXISTS` 证据、`invariants.md` 未更新，或 PassedThisRound 未更新清单，都会进入人工复核事项。新增 `test/invariant-fuzz-evidence.test.js`（21 项纯函数测试）。
 
 ### Added
 

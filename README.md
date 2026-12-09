@@ -72,8 +72,8 @@
 | （无） | 代码分析与不变量识别 | `generate-invariants-template` | 仅需 Hardhat | N/A |
 | **slither** | Solidity 静态分析工具，检测常见漏洞模式 | `smart-contract-audit-pipeline` (L1 阶段) | `pip install slither-analyzer` | 如实记一条 `severity=Info` 说明工具不可用及原因，不编造扫描结果 |
 | **aderyn** | Rust 编写的高性能静态分析工具（slither 的替代品） | `smart-contract-audit-pipeline` (L1 阶段) | `cargo install aderyn` | 如实记一条 `severity=Info` 说明工具不可用及原因，不编造扫描结果 |
-| **echidna** | 以太坊智能合约模糊测试工具，用于不变量检验 | `invariant-fuzz-campaign` | `pip install echidna` | 返回 `available=false, status=ToolUnavailable` 并说明原因，不伪造 fuzz 结果 |
-| **medusa** | Go 编写的高性能合约模糊测试工具（echidna 的补充） | `invariant-fuzz-campaign` | `cargo install medusa` | 返回 `available=false, status=ToolUnavailable` 并说明原因，不伪造 fuzz 结果 |
+| **echidna** | 以太坊智能合约模糊测试工具，用于不变量检验 | `invariant-fuzz-campaign` | `pip install echidna` | 引擎 agent 回传 `installed=false, termination=not_installed` 并说明原因，由代码判定 `ToolUnavailable`，不伪造 fuzz 结果 |
+| **medusa** | Go 编写的高性能合约模糊测试工具（echidna 的补充） | `invariant-fuzz-campaign` | `cargo install medusa` | 引擎 agent 回传 `installed=false, termination=not_installed` 并说明原因，由代码判定 `ToolUnavailable`，不伪造 fuzz 结果 |
 | **halmos** | 以太坊智能合约符号执行验证工具，用于形式化验证 | `formal-verification-halmos` | `pip install halmos` | 返回 `result=ToolUnavailable`，不伪造证明结果 |
 
 ### 快速安装
@@ -231,7 +231,7 @@ formal-verification-halmos
 
 ### 不变量模糊测试报告
 
-每轮 `invariant-fuzz-campaign` 正常走完流程后，会覆盖生成 `.audit/reports/invariant-fuzz-latest.md`。内容包含本轮运行参数（引擎/轮数/时间预算）、概览、阻断项（Falsified）、逐不变量结果，以及每条不变量按引擎展开的明细（状态、调用次数、反例、corpus 目录）。
+每轮 `invariant-fuzz-campaign` 正常走完流程后，会覆盖生成 `.audit/reports/invariant-fuzz-latest.md`。内容包含本轮运行参数（引擎/轮数/时间预算）、概览、人工复核事项、阻断项（Falsified）、未验证项（Skipped）、逐不变量结果，以及每条不变量按引擎展开的明细（代码判定、终止原因、调用次数、反例、原始证据摘录、corpus 目录）。综合状态与计数由代码根据引擎回传的原始证据推导，不是模型自报；引擎 agent 只负责执行并采集证据。
 
 和总报告一样，归档失败（写入异常、路径不符、内容被概括/截断）只会在返回值的 `archive: { status, path, writtenLength?, error? }` 字段里如实记录、并触发 `log()` 告警，不会影响 `invariants` / `global` 这两个已经算好的结果。
 
@@ -249,6 +249,7 @@ formal-verification-halmos
 - `.audit/invariants.md` —— 不变量清单（由 `generate-invariants-template` 初始生成，之后人工维护）
 - `.audit/false-positives.md` —— 已确认误报库
 - `.audit/exemptions.md` —— 书面豁免记录
+- `.audit/fuzz-config/` —— `invariant-fuzz-campaign` 的 Echidna/Medusa 引擎配置，按不变量 ID 分目录（`<INV-ID>/echidna.yaml`、`<INV-ID>/medusa.json`）；只在此固定路径生成与复用
 - `.audit/regression/` —— PoC/反例回归测试永久保留目录
 - `.audit/reports/` —— L1 扫描原始报告与各工作流的 `-latest.md` 汇总报告
 - `.audit/reports/audit-latest.md` —— `smart-contract-audit-pipeline` 本轮 L1–L4 的整体汇总、门禁、PoC、人工复核项和可选元信息；每次运行覆盖更新
